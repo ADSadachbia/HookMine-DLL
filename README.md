@@ -68,13 +68,31 @@ A:\msys64\ucrt64\bin\g++.exe -shared -O2 -std=c++17 -static -static-libgcc -stat
   -o dist\hookmine_pull_v11_range_v2.dll src\hookmine_pull_v11_range_v2.cpp
 ```
 
-Deploy by copying the DLL to:
+## Compiled DLLs / deployment
 
-```text
-B:\SteamLibrary\steamapps\common\Dishonored2\NativeMods\dinput8_HookminePull.dll
-```
+The `dist/` folder contains compiled DLLs:
 
-The DLL also exports `DirectInput8Create` / `InitMod` for loader compatibility.
+- `dist/hookmine_pull_v11_range_v2.dll` - best current build (v11.2-range-fast).
+- `dist/hookmine_pull_v11*.dll` - v11 / v11 range builds.
+- `dist/dinput8.dll` - **D2ModLoader** (mod loader). This is the loader placed in the game root; it loads native mods from `NativeMods/`.
+
+### How to use
+
+1. Copy `dist/dinput8.dll` (D2ModLoader) to the game root if you don't already have it:
+   ```text
+   B:\SteamLibrary\steamapps\common\Dishonored2\dinput8.dll
+   ```
+2. Copy the hookmine DLL to `NativeMods/`:
+   ```text
+   B:\SteamLibrary\steamapps\common\Dishonored2\NativeMods\dinput8_HookminePull.dll
+   ```
+3. Place `dinput8_HookminePull.ini` next to the deployed DLL (optional, defaults apply).
+
+### Loader compatibility
+
+This DLL is designed to work **with D2ModLoader** (`dinput8.dll` in the game root). D2ModLoader loads DLLs from `NativeMods/` and calls their `InitMod()` export.
+
+It is **not** a standalone replacement for the game's DirectInput8 DLL: its `DirectInput8Create` export returns `E_NOTIMPL` and does not forward to the real `dinput8.dll`, so using it alone as `Dishonored2/dinput8.dll` would break input. Use it as a NativeMods plugin loaded by D2ModLoader.
 
 ## Config (`dinput8_HookminePull.ini`)
 
