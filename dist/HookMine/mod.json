@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 2,
+  "id": "mio.hookmine",
+  "name": "HookMine (DOTO port)",
+  "version": "0.1.0",
+  "dll": "HookMine.dll",
+  "description": "Skeleton plugin for bringing Dishonored: Death of the Outsider hookmines into Dishonored 2. Requires RE/hook work for the actual drag mechanic.",
+  "settings": [
+    {
+      "key": "enabled",
+      "type": "bool",
+      "label": "Enable HookMine plugin",
+      "default": true
+    },
+    {
+      "key": "debugLog",
+      "type": "bool",
+      "label": "Verbose debug logging",
+      "default": false
+    },
+    {
+      "key": "pullForce",
+      "type": "int",
+      "label": "Pull force (placeholder)",
+      "default": 100,
+      "min": 0,
+      "max": 500
+    }
+  ]
+}

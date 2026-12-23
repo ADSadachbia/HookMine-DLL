@@ -1,0 +1,231 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+// Dishonored2.exe 1.77.9.0 (Steam) - RVAs adjusted by -0xC00 from Claude's working build
+static const uintptr_t RVA_FILTRO   = 0x449B20;  // arkCpntStunMine sensor/filter
+static const uintptr_t RVA_RESOLVE  = 0x7B5200;  // handle -> entity
+static const uintptr_t RVA_ORIGEN   = 0x877630;  // entity -> position float[3]
+static const uintptr_t RVA_TELEPORT = 0x87C5E0;  // teleport(pos, mat3, bool)
+static const uintptr_t RVA_GLOBAL   = 0x39A4690; // game global ptr
+
+typedef void (*FiltroFn)(uint8_t *mine, uint8_t *lista);
+typedef void *(*ResolveFn)(void *mgr, uint32_t *handle);
+typedef void (*OrigenFn)(void *entidad, float *xyz);
+typedef void (*TeleportFn)(void *entidad, const float *pos, const float *mat3, bool flag);
+
+static uint8_t *g_base = nullptr;
+static FiltroFn g_stun = nullptr;
+static char g_log[MAX_PATH] = {};
+static char g_ini[MAX_PATH] = {};
+static float g_distancia = 0.5f;
+static DWORD g_duracion = 300;
+static CRITICAL_SECTION g_cs;
+static bool g_csInit = false;
+static volatile LONG g_hits = 0;
+
+struct Tiron {
+    uint8_t *mine;
+    uint32_t handle;
+    float ini[3], fin[3];
+    DWORD inicio;
+    int pasos;
+    bool activo;
+};
+static Tiron g_pull[16];
+
+static void Log(const char *fmt, ...) {
+    FILE *f = fopen(g_log, "a");
+    if (!f) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    fprintf(f, "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static bool PtrOk(const void *p) {
+    uintptr_t v = (uintptr_t)p;
+    return v > 0x10000 && v < 0x0000800000000000ULL;
+}
+
+static void *Entidad(uint32_t handle) {
+    uint8_t *global = *(uint8_t **)(g_base + RVA_GLOBAL);
+    if (!PtrOk(global)) return NULL;
+    void *mgr = global + 0x3130B0;
+    return ((ResolveFn)(g_base + RVA_RESOLVE))(mgr, &handle);
+}
+
+static bool LeerPos(void *ent, float out[3]) {
+    if (!PtrOk(ent)) return false;
+    out[0]=out[1]=out[2]=0;
+    ((OrigenFn)(g_base + RVA_ORIGEN))(ent, out);
+    if (!std::isfinite(out[0]) || !std::isfinite(out[1]) || !std::isfinite(out[2])) return false;
+    if (fabsf(out[0]) > 500000.f || fabsf(out[1]) > 500000.f || fabsf(out[2]) > 500000.f) return false;
+    return true;
+}
+
+static void Avanzar(Tiron &t) {
+    void *ent = Entidad(t.handle);
+    if (!ent) { t.activo = false; return; }
+    DWORD pasado = GetTickCount() - t.inicio;
+    float k = pasado >= g_duracion ? 1.0f : (float)pasado / (float)g_duracion;
+    float k2 = k * k;
+    float pos[3] = {
+        t.ini[0] + (t.fin[0] - t.ini[0]) * k2,
+        t.ini[1] + (t.fin[1] - t.ini[1]) * k2,
+        t.ini[2] + (t.fin[2] - t.ini[2]) * k2
+    };
+    float axis[9];
+    memcpy(axis, (uint8_t *)ent + 0x30C, sizeof(axis));
+    ((TeleportFn)(g_base + RVA_TELEPORT))(ent, pos, axis, false);
+    t.pasos++;
+    if (k >= 1.0f) {
+        Log("pull hecho: handle=%08X pasos=%d ms=%lu", t.handle, t.pasos, (unsigned long)pasado);
+        t.activo = false;
+    }
+}
+
+static void Empezar(uint8_t *mine, uint8_t *lista) {
+    DWORD ahora = GetTickCount();
+    Tiron *libre = nullptr;
+    for (auto &t : g_pull) {
+        if (t.activo && t.mine == mine && (ahora - t.inicio) < 2000) return;
+        if (!t.activo && !libre) libre = &t;
+    }
+    if (!libre) return;
+
+    uint8_t *datos = *(uint8_t **)lista;
+    if (!PtrOk(datos)) return;
+    uint32_t handle = *(uint32_t *)(datos);
+    void *ent = Entidad(handle);
+    if (!ent) return;
+
+    uint8_t *mineObj = *(uint8_t **)(mine + 0x10);
+    if (!PtrOk(mineObj)) return;
+    float *mp = (float *)(mineObj + 0x300);
+    float m[3] = { mp[0], mp[1], mp[2] };
+    float p[3] = {0,0,0};
+    if (!LeerPos(ent, p)) return;
+
+    float dx = p[0] - m[0], dy = p[1] - m[1];
+    float d = sqrtf(dx * dx + dy * dy);
+    if (d <= g_distancia || d > 25.0f) return;
+
+    *libre = {};
+    libre->mine = mine; libre->handle = handle;
+    libre->ini[0]=p[0]; libre->ini[1]=p[1]; libre->ini[2]=p[2];
+    libre->fin[0]=m[0] + dx / d * g_distancia;
+    libre->fin[1]=m[1] + dy / d * g_distancia;
+    libre->fin[2]=p[2];
+    libre->inicio = ahora; libre->activo = true;
+    Log("pull start: handle=%08X d=%.2f (%.2f %.2f %.2f) -> (%.2f %.2f %.2f)", handle, d, p[0],p[1],p[2], libre->fin[0],libre->fin[1],libre->fin[2]);
+}
+
+static void HookStun(uint8_t *mine, uint8_t *lista) {
+    g_stun(mine, lista);
+    if (!PtrOk(mine) || !PtrOk(lista)) return;
+    if (!g_csInit) return;
+    EnterCriticalSection(&g_cs);
+    int state = *(int *)(mine + 0x2C);
+    if (state == 2) {
+        uint32_t n = *(uint32_t *)(lista + 8) & 0xFFFFFF;
+        if (n) {
+            LONG h = InterlockedIncrement(&g_hits);
+            if (h < 50 || (h % 100) == 0) Log("hit #%ld state=2 targets=%u", (long)h, (unsigned)n);
+            Empezar(mine, lista);
+        }
+    }
+    for (auto &t : g_pull) { if (t.activo && t.mine == mine) Avanzar(t); }
+    LeaveCriticalSection(&g_cs);
+}
+
+static void SaltoAbsoluto(uint8_t *en, const void *destino) {
+    const uint8_t jmp[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    memcpy(en, jmp, 6);
+    memcpy(en + 6, &destino, 8);
+}
+
+static bool InstalarHook(const char *nombre, uintptr_t rva, const uint8_t *firma, size_t n, void *hookFn, void **outOriginal) {
+    uint8_t *destino = g_base + rva;
+    DWORD prot0;
+    if (!VirtualProtect(destino, n, PAGE_EXECUTE_READWRITE, &prot0)) { Log("%s: VirtualProtect fallo", nombre); return false; }
+
+    // If already an absolute JMP we installed-style, chain by swapping target
+    if (destino[0] == 0xFF && destino[1] == 0x25 && destino[2] == 0x00 && destino[3] == 0x00 && destino[4] == 0x00 && destino[5] == 0x00) {
+        void *prev = nullptr;
+        memcpy(&prev, destino + 6, 8);
+        Log("%s: already hooked (abs jmp) at %p, chaining. prev=%p", nombre, destino, prev);
+        void *newFn = hookFn;
+        memcpy(destino + 6, &newFn, 8);
+        VirtualProtect(destino, n, prot0, &prot0);
+        FlushInstructionCache(GetCurrentProcess(), destino, n);
+        *outOriginal = prev;
+        return true;
+    }
+
+    bool firmaOk = (memcmp(destino, firma, n) == 0);
+    Log("%s: signatureOk=%d at %p", nombre, (int)firmaOk, destino);
+    Log("  expected: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+        firma[0],firma[1],firma[2],firma[3],firma[4],firma[5],firma[6],firma[7],firma[8],firma[9],firma[10],firma[11],firma[12],firma[13]);
+    Log("  actual:   %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+        destino[0],destino[1],destino[2],destino[3],destino[4],destino[5],destino[6],destino[7],destino[8],destino[9],destino[10],destino[11],destino[12],destino[13]);
+
+    uint8_t *tramp = (uint8_t *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) { Log("%s: VirtualAlloc fallo", nombre); VirtualProtect(destino, n, prot0, &prot0); return false; }
+    memcpy(tramp, destino, n);                    // preserve current bytes (original OR other mod's patch)
+    SaltoAbsoluto(tramp + n, destino + n);        // continue at original+ n
+    SaltoAbsoluto(destino, hookFn);               // redirect entry to us
+    VirtualProtect(destino, n, prot0, &prot0);
+    FlushInstructionCache(GetCurrentProcess(), destino, n);
+    *outOriginal = tramp;
+    Log("%s: hook installed at %p trampoline=%p", nombre, destino, tramp);
+    return true;
+}
+
+static DWORD WINAPI Iniciar(LPVOID) {
+    static const uint8_t fFiltro[14] = {0x48,0x8B,0xC4,0x48,0x89,0x48,0x08,0x55,0x56,0x57,0x41,0x54,0x41,0x55};
+
+    Sleep(3000); // let other mods settle
+    g_base = (uint8_t *)GetModuleHandleA(NULL);
+    HMODULE self = NULL;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&Iniciar, &self);
+    if (self) GetModuleFileNameA(self, g_log, MAX_PATH);
+    else GetModuleFileNameA((HMODULE)g_base, g_log, MAX_PATH);
+    char *punto = strrchr(g_log, '.'); if (punto) strcpy(punto, ".log");
+    strcpy(g_ini, g_log);
+    char *ext = strrchr(g_ini, '.'); if (ext) strcpy(ext, ".ini");
+    g_distancia = GetPrivateProfileIntA("HookMine", "DistanciaCm", 50, g_ini) / 100.0f;
+    g_duracion  = GetPrivateProfileIntA("HookMine", "DuracionMs", 300, g_ini);
+
+    Log("=== HookMine (pull v4-chain) init base=%p dist=%.2fm dur=%lums ===", g_base, (double)g_distancia, (unsigned long)g_duracion);
+    Log("RVAs: filtro=%p resolve=%p origen=%p teleport=%p global=%p", (void*)RVA_FILTRO,(void*)RVA_RESOLVE,(void*)RVA_ORIGEN,(void*)RVA_TELEPORT,(void*)RVA_GLOBAL);
+    uint8_t *tb = g_base + RVA_TELEPORT;
+    Log("tele bytes: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X", tb[0],tb[1],tb[2],tb[3],tb[4],tb[5],tb[6],tb[7],tb[8],tb[9],tb[10],tb[11]);
+
+    void *orig = nullptr;
+    if (InstalarHook("STUN", RVA_FILTRO, fFiltro, sizeof(fFiltro), (void*)&HookStun, &orig)) {
+        g_stun = (FiltroFn)orig;
+        Log("HookMine activo (tira al objetivo hacia la mine).");
+    } else {
+        Log("Could not hook STUN.");
+    }
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE dll, DWORD motivo, LPVOID) {
+    if (motivo == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(dll);
+        InitializeCriticalSection(&g_cs);
+        g_csInit = true;
+        HANDLE h = CreateThread(NULL, 0, Iniciar, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+    }
+    return TRUE;
+}
+
+extern "C" __declspec(dllexport) void InitMod() {}
+extern "C" __declspec(dllexport) HRESULT WINAPI DirectInput8Create(HINSTANCE, DWORD, void*, void**, void*) { return 0x80004002L; }
