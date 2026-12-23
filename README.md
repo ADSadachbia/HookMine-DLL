@@ -80,11 +80,11 @@ The `dist/` folder contains compiled DLLs:
 
 1. Copy `dist/dinput8.dll` (D2ModLoader) to the game root if you don't already have it:
    ```text
-   B:\SteamLibrary\steamapps\common\Dishonored2\dinput8.dll
+   steamapps\common\Dishonored2\dinput8.dll
    ```
 2. Copy the hookmine DLL to `NativeMods/`:
    ```text
-   B:\SteamLibrary\steamapps\common\Dishonored2\NativeMods\dinput8_HookminePull.dll
+   steamapps\common\Dishonored2\NativeMods\dinput8_HookminePull.dll
    ```
 3. Place `dinput8_HookminePull.ini` next to the deployed DLL (optional, defaults apply).
 
